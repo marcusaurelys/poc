@@ -53,12 +53,18 @@ Usage:
     git clone https://github.com/raileymontalan/pacute-bench.git
 
     python pacute_tokenizer_poc.py \
-        --model Qwen/Qwen2.5-1.5B-Instruct \
+        --model Qwen/Qwen2.5-14B-Instruct \
         --repo-dir ./pacute-bench \
-        --benchmark morphological_extraction_gen \
-        --lang tl \
+        --benchmark composition_gen manipulation_gen morphological_extraction_gen \
+                    morphological_production_gen syllabification_gen \
+        --lang en \
         --max-samples 50 \
-        --schemes canonical random char syllable
+        --schemes canonical random char syllable \
+        --save-predictions preds.jsonl
+
+    # multiple --benchmark values load the model ONCE and reuse it across all
+    # of them, then print a per-benchmark table plus a combined summary table
+    # at the end (exact match % and contains match %, benchmark x scheme).
 """
 
 import argparse
@@ -410,12 +416,14 @@ def main():
         help="Path to a cloned raileymontalan/pacute-bench checkout",
     )
     parser.add_argument(
-        "--benchmark", default="morphological_extraction_gen", choices=GEN_BENCHMARKS,
-        help="Which *_gen benchmark file to load from <repo-dir>/data/benchmarks/",
+        "--benchmark", nargs="+", default=["morphological_extraction_gen"], choices=GEN_BENCHMARKS,
+        help="One or more *_gen benchmark files to load from <repo-dir>/data/benchmarks/. "
+             "The model is loaded once and reused across all of them.",
     )
     parser.add_argument(
         "--data", default=None,
-        help="Explicit path to a jsonl file, overrides --repo-dir/--benchmark",
+        help="Explicit path to a single jsonl file, overrides --repo-dir/--benchmark. "
+             "Only usable with a single benchmark at a time.",
     )
     parser.add_argument("--lang", default="en", choices=["en", "tl"])
     parser.add_argument("--max-samples", type=int, default=50)
@@ -441,15 +449,23 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    data_path = args.data or os.path.join(args.repo_dir, "data", "benchmarks", f"{args.benchmark}.jsonl")
-    if "_mcq" in os.path.basename(data_path):
-        print(
-            "This script only handles *_gen files (free-form generation, scored "
-            "via exact/contains/prefix match). *_mcq files use a letter-label + "
-            "options schema meant for log-prob scoring -- see pacute-bench's README.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    if args.data:
+        benchmark_paths = [(os.path.splitext(os.path.basename(args.data))[0], args.data)]
+    else:
+        benchmark_paths = [
+            (b, os.path.join(args.repo_dir, "data", "benchmarks", f"{b}.jsonl"))
+            for b in args.benchmark
+        ]
+
+    for _, path in benchmark_paths:
+        if "_mcq" in os.path.basename(path):
+            print(
+                "This script only handles *_gen files (free-form generation, scored "
+                "via exact/contains/prefix match). *_mcq files use a letter-label + "
+                "options schema meant for log-prob scoring -- see pacute-bench's README.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     syllables_path = os.path.join(args.repo_dir, "data", "corpora", "pacute_data", "syllables.jsonl")
     syllable_dict = load_syllable_dict(syllables_path)
@@ -471,83 +487,114 @@ def main():
 
     vocab_set, vocab_to_id = build_vocab(tokenizer)
 
-    samples = load_jsonl(data_path, max_samples=args.max_samples)
-    if not samples:
-        print(f"No samples loaded from {data_path}", file=sys.stderr)
-        sys.exit(1)
+    all_results = {}          # {benchmark_name: {scheme: {"exact":..,"contains":..,"prefix":..,"n":..}}}
+    all_prediction_records = []
 
-    first_inp, first_tgt = extract_fields(samples[0], lang=args.lang)
-    if first_inp is None or first_tgt is None:
-        print(f"Could not parse schema for {data_path}. First record's keys:")
-        print(f"  {list(samples[0].keys())}")
-        print("This shouldn't happen for the standard *_gen files -- please check the file.")
-        sys.exit(1)
+    for bench_name, data_path in benchmark_paths:
+        print(f"\n{'=' * 70}\nBenchmark: {bench_name}  ({data_path})\n{'=' * 70}")
 
-    print(f"Loaded {len(samples)} samples from {data_path}")
-    print(f"Example instruction ({args.lang}): {first_inp}")
-    print(f"Example gold answer: {first_tgt}\n")
-
-    results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0} for scheme in args.schemes}
-    prediction_records = []
-
-    for i, sample in enumerate(samples):
-        instruction, gold = extract_fields(sample, lang=args.lang)
-        if instruction is None or gold is None:
+        samples = load_jsonl(data_path, max_samples=args.max_samples)
+        if not samples:
+            print(f"No samples loaded from {data_path}, skipping.", file=sys.stderr)
             continue
 
-        prompt_text = build_prompt_text(tokenizer, instruction)
+        first_inp, first_tgt = extract_fields(samples[0], lang=args.lang)
+        if first_inp is None or first_tgt is None:
+            print(f"Could not parse schema for {data_path}. First record's keys:")
+            print(f"  {list(samples[0].keys())}")
+            print("Skipping this benchmark.")
+            continue
 
-        for scheme in args.schemes:
-            encode_fn = SCHEMES[scheme]
-            input_ids = encode_fn(
-                prompt_text, tokenizer,
-                vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
-            )
-            pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
-            is_correct = exact_match(pred, gold)
+        print(f"Loaded {len(samples)} samples")
+        print(f"Example instruction ({args.lang}): {first_inp}")
+        print(f"Example gold answer: {first_tgt}\n")
 
-            r = results[scheme]
-            r["n"] += 1
-            r["exact"] += is_correct
-            r["contains"] += contains_match(pred, gold)
-            r["prefix"] += prefix_match(pred, gold)
+        results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0} for scheme in args.schemes}
 
-            prediction_records.append({
-                "id": sample.get("id"),
-                "scheme": scheme,
-                "instruction": instruction,
-                "gold": gold,
-                "prediction": pred,
-                "num_input_tokens": len(input_ids),
-                "exact_match": bool(is_correct),
-            })
+        for i, sample in enumerate(samples):
+            instruction, gold = extract_fields(sample, lang=args.lang)
+            if instruction is None or gold is None:
+                continue
+
+            prompt_text = build_prompt_text(tokenizer, instruction)
+
+            for scheme in args.schemes:
+                encode_fn = SCHEMES[scheme]
+                input_ids = encode_fn(
+                    prompt_text, tokenizer,
+                    vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
+                )
+                pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
+                is_correct = exact_match(pred, gold)
+
+                r = results[scheme]
+                r["n"] += 1
+                r["exact"] += is_correct
+                r["contains"] += contains_match(pred, gold)
+                r["prefix"] += prefix_match(pred, gold)
+
+                all_prediction_records.append({
+                    "benchmark": bench_name,
+                    "id": sample.get("id"),
+                    "scheme": scheme,
+                    "instruction": instruction,
+                    "gold": gold,
+                    "prediction": pred,
+                    "num_input_tokens": len(input_ids),
+                    "exact_match": bool(is_correct),
+                })
+
+                if i < args.print_examples:
+                    print(f"  [{scheme}] id={sample.get('id')} tokens={len(input_ids)}")
+                    print(f"    gold: {gold!r}")
+                    print(f"    pred: {pred!r}")
 
             if i < args.print_examples:
-                print(f"  [{scheme}] id={sample.get('id')} tokens={len(input_ids)}")
-                print(f"    gold: {gold!r}")
-                print(f"    pred: {pred!r}")
+                print()
 
-        if i < args.print_examples:
-            print()
+            if (i + 1) % 10 == 0:
+                print(f"  ... {i + 1}/{len(samples)} samples done")
 
-        if (i + 1) % 10 == 0:
-            print(f"  ... {i + 1}/{len(samples)} samples done")
+        all_results[bench_name] = results
+
+        print(f"\n--- Results: {bench_name} ---")
+        print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8}")
+        for scheme in args.schemes:
+            r = results[scheme]
+            n = max(r["n"], 1)
+            print(
+                f"{scheme:<12} {r['n']:>5} "
+                f"{r['exact'] / n:>8.1%} {r['contains'] / n:>10.1%} {r['prefix'] / n:>8.1%}"
+            )
 
     if args.save_predictions:
         with open(args.save_predictions, "w", encoding="utf-8") as f:
-            for rec in prediction_records:
+            for rec in all_prediction_records:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"\nWrote {len(prediction_records)} prediction records to {args.save_predictions}")
+        print(f"\nWrote {len(all_prediction_records)} prediction records to {args.save_predictions}")
 
-    print("\n=== Results ===")
-    print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8}")
-    for scheme in args.schemes:
-        r = results[scheme]
-        n = max(r["n"], 1)
-        print(
-            f"{scheme:<12} {r['n']:>5} "
-            f"{r['exact'] / n:>8.1%} {r['contains'] / n:>10.1%} {r['prefix'] / n:>8.1%}"
-        )
+    if len(all_results) > 1:
+        print("\n" + "=" * 70)
+        print("=== Combined summary: exact match % ===")
+        header = f"{'benchmark':<32}" + "".join(f"{s:>12}" for s in args.schemes)
+        print(header)
+        for bench_name, results in all_results.items():
+            row = f"{bench_name:<32}"
+            for scheme in args.schemes:
+                r = results[scheme]
+                n = max(r["n"], 1)
+                row += f"{r['exact'] / n:>11.1%} "
+            print(row)
+
+        print("\n=== Combined summary: contains match % ===")
+        print(header)
+        for bench_name, results in all_results.items():
+            row = f"{bench_name:<32}"
+            for scheme in args.schemes:
+                r = results[scheme]
+                n = max(r["n"], 1)
+                row += f"{r['contains'] / n:>11.1%} "
+            print(row)
 
     if "syllable" in args.schemes:
         hits = _SYLLABLE_FALLBACK_COUNT["dict_hits"]
