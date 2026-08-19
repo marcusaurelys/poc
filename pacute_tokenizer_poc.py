@@ -1,0 +1,522 @@
+"""
+pacute_tokenizer_poc.py
+
+Proof-of-concept: evaluate a single open-source instruct model on real
+pacute-bench GEN-format data under four inference-time tokenization schemes,
+WITHOUT any retraining:
+
+  1. canonical  - the model's normal tokenizer output
+  2. random     - a random, more fine-grained re-segmentation of the same
+                  text using ONLY tokens already in the model's vocabulary
+                  (implements the algorithm from Zheng et al. 2025,
+                  "Broken Tokens?", Appendix A)
+  3. char       - character-level segmentation (each character encoded
+                  individually, falling back to the tokenizer's own
+                  byte/subword handling when a bare character isn't a
+                  single vocab entry)
+  4. syllable   - Filipino syllable-level segmentation, backed by the real
+                  UP Diksiyonaryong Filipino syllable list that ships with
+                  pacute-bench (data/corpora/pacute_data/syllables.jsonl,
+                  ~14.5k root-word entries). Words not in that dictionary
+                  (mostly inflected/derived forms -- e.g. "kumain" isn't in
+                  there, only the root "kain" would be) fall back to a
+                  rough rule-of-thumb (C)(C)V(C) heuristic splitter. Either
+                  way, if the resulting syllable isn't a single token in the
+                  model's vocabulary, that syllable falls back further to
+                  character-level encoding.
+
+DATA SCHEMA (confirmed against the actual repo, not guessed):
+  pacute-bench/data/benchmarks/*.jsonl comes in three different shapes:
+
+  (A) composition_gen, manipulation_gen, morphological_extraction_gen,
+      morphological_production_gen, syllabification_gen:
+        {"category": ..., "subcategory": ..., "id": ...,
+         "prompts": [{"text_en": ..., "text_tl": ...}],
+         "label": <gold answer string>}
+
+  (B) langgame_gen, cute_gen, multi_digit_addition_gen:
+        {"question": ..., "answer": <gold answer string>, "id": ...}
+      (no English/Filipino split -- these are language-agnostic/control tasks)
+
+  (C) hierarchical_gen:
+        {"level": ..., "category": ..., "subcategory": ..., "id": ...,
+         "prompt_en": ..., "prompt_tl": ..., "answer": <gold answer string>,
+         "word": ..., "metadata": {...}}
+
+  The corresponding *_mcq.jsonl files use a DIFFERENT schema again (a letter
+  label + an options/choice list) and are meant for log-prob scoring, not
+  generation -- this script only handles the *_gen files. Passing an *_mcq
+  file will raise a clear error rather than silently scoring nonsense.
+
+Usage:
+    pip install torch transformers accelerate
+    git clone https://github.com/raileymontalan/pacute-bench.git
+
+    python pacute_tokenizer_poc.py \
+        --model Qwen/Qwen2.5-1.5B-Instruct \
+        --repo-dir ./pacute-bench \
+        --benchmark morphological_extraction_gen \
+        --lang tl \
+        --max-samples 50 \
+        --schemes canonical random char syllable
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+GEN_BENCHMARKS = [
+    "composition_gen",
+    "manipulation_gen",
+    "morphological_extraction_gen",
+    "morphological_production_gen",
+    "syllabification_gen",
+    "hierarchical_gen",
+    "langgame_gen",
+    "cute_gen",
+    "multi_digit_addition_gen",
+]
+
+
+# ---------------------------------------------------------------------------
+# Vocabulary helpers
+# ---------------------------------------------------------------------------
+
+def build_vocab(tokenizer):
+    """Returns (vocab_set, vocab_to_id) over the tokenizer's internal token
+    strings (i.e. the strings produced by tokenizer.tokenize(), which include
+    markers like 'Ġ' for byte-level BPE tokenizers)."""
+    vocab_to_id = tokenizer.get_vocab()
+    vocab_set = set(vocab_to_id.keys())
+    return vocab_set, vocab_to_id
+
+
+# ---------------------------------------------------------------------------
+# Scheme 1: canonical
+# ---------------------------------------------------------------------------
+
+def encode_canonical(text, tokenizer, **_):
+    return tokenizer.encode(text, add_special_tokens=False)
+
+
+# ---------------------------------------------------------------------------
+# Scheme 2: random non-canonical (finer-grained), same vocabulary
+# Implements Zheng et al. 2025 Appendix A: uniformly sample a segmentation
+# strictly finer than the canonical one, for each canonical token independently.
+# ---------------------------------------------------------------------------
+
+def _random_finer_tokenization(token_str, vocab_set):
+    """Given one canonical token's internal string, return a list of internal
+    token strings (each in vocab_set) that concatenate back to token_str,
+    sampled uniformly among segmentations strictly finer than [token_str]
+    itself. If no finer segmentation exists, returns [token_str] unchanged."""
+    n = len(token_str)
+    memo = {}
+
+    def count_segments(start):
+        if start == n:
+            return 1
+        if start in memo:
+            return memo[start]
+        total = 0
+        for end in range(start + 1, n + 1):
+            if token_str[start:end] in vocab_set:
+                total += count_segments(end)
+        memo[start] = total
+        return total
+
+    def build_segments(start):
+        if start == n:
+            return []
+        cands = []
+        for end in range(start + 1, n + 1):
+            sub = token_str[start:end]
+            if sub in vocab_set:
+                c = count_segments(end)
+                if c > 0:
+                    cands.append((sub, end, c))
+        chosen_sub, chosen_end, _ = random.choices(
+            cands, weights=[c for *_, c in cands], k=1
+        )[0]
+        return [chosen_sub] + build_segments(chosen_end)
+
+    # Top level: exclude the whole-token candidate (end == n) so we're forced
+    # into a strictly finer segmentation, if any alternative exists.
+    top_cands = []
+    for end in range(1, n):  # end < n on purpose
+        sub = token_str[0:end]
+        if sub in vocab_set:
+            c = count_segments(end)
+            if c > 0:
+                top_cands.append((sub, end, c))
+
+    if not top_cands:
+        return [token_str]  # can't be split any finer with this vocabulary
+
+    chosen_sub, chosen_end, _ = random.choices(
+        top_cands, weights=[c for *_, c in top_cands], k=1
+    )[0]
+    return [chosen_sub] + build_segments(chosen_end)
+
+
+def encode_random(text, tokenizer, vocab_set, vocab_to_id, **_):
+    canonical_tokens = tokenizer.tokenize(text)
+    out_ids = []
+    for tok in canonical_tokens:
+        for piece in _random_finer_tokenization(tok, vocab_set):
+            out_ids.append(vocab_to_id[piece])
+    return out_ids
+
+
+# ---------------------------------------------------------------------------
+# Scheme 3: character-level
+# ---------------------------------------------------------------------------
+
+def encode_char_level(text, tokenizer, vocab_to_id=None, **_):
+    """Splits each canonical token's internal string into single characters,
+    looking each up in vocab directly; falls back to the tokenizer's own
+    encode() for characters that aren't standalone vocab entries (e.g. some
+    byte-level BPE tokenizers don't have a bare 'Ġ' entry)."""
+    if vocab_to_id is None:
+        vocab_to_id = tokenizer.get_vocab()
+    canonical_tokens = tokenizer.tokenize(text)
+    ids = []
+    for tok in canonical_tokens:
+        for ch in tok:
+            if ch in vocab_to_id:
+                ids.append(vocab_to_id[ch])
+            else:
+                ids.extend(tokenizer.encode(ch, add_special_tokens=False))
+    return ids
+
+
+# ---------------------------------------------------------------------------
+# Scheme 4: syllable-level (real dictionary + Filipino heuristic fallback)
+# ---------------------------------------------------------------------------
+
+_VOWELS = set("aeiouAEIOU")
+_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+|[^A-Za-zÀ-ÿ]+")
+
+# Populated by load_syllable_dict(); tracked so you can see fallback rate.
+_SYLLABLE_FALLBACK_COUNT = {"dict_hits": 0, "heuristic_fallbacks": 0}
+
+
+def load_syllable_dict(path):
+    """Loads pacute-bench's real syllable dictionary (from the UP
+    Diksiyonaryong Filipino) if available. Returns {} if the file isn't
+    found -- callers should treat that as "use the heuristic for everything"
+    and print a warning."""
+    d = {}
+    if not path or not os.path.exists(path):
+        return d
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            w = entry.get("normalized_word")
+            syl = entry.get("normalized_syllable_list")
+            if w and syl:
+                d[w.lower()] = syl
+    return d
+
+
+def _heuristic_syllabify(word):
+    """Rough (C)(C)V(C) heuristic syllabifier, used ONLY when a word isn't in
+    the real syllable dictionary (typically inflected/derived forms, since
+    the dictionary is root-word-oriented). NOT linguistically rigorous:
+      - VV (no consonants between vowels): split between the two vowels.
+      - VCV (1 consonant between vowels): split before the consonant.
+      - VCCV (2 consonants between vowels): split between the consonants.
+      - VCCCV+ (3+ consonants): split after the first consonant.
+    """
+    vowel_idx = [i for i, c in enumerate(word) if c in _VOWELS]
+    if len(vowel_idx) <= 1:
+        return [word]
+
+    split_points = []
+    for a, b in zip(vowel_idx, vowel_idx[1:]):
+        n_consonants = b - a - 1
+        if n_consonants == 0:
+            split_points.append(b)
+        elif n_consonants == 1:
+            split_points.append(a + 1)
+        else:  # 2 or 3+ consonants
+            split_points.append(a + 2)
+
+    syllables = []
+    prev = 0
+    for sp in split_points:
+        syllables.append(word[prev:sp])
+        prev = sp
+    syllables.append(word[prev:])
+    return [s for s in syllables if s]
+
+
+def syllabify_filipino(word, syllable_dict=None):
+    if syllable_dict:
+        real = syllable_dict.get(word.lower())
+        if real:
+            _SYLLABLE_FALLBACK_COUNT["dict_hits"] += 1
+            return real
+    _SYLLABLE_FALLBACK_COUNT["heuristic_fallbacks"] += 1
+    return _heuristic_syllabify(word)
+
+
+def encode_syllable_level(text, tokenizer, vocab_to_id=None, syllable_dict=None, **_):
+    if vocab_to_id is None:
+        vocab_to_id = tokenizer.get_vocab()
+
+    ids = []
+    for match in _WORD_RE.finditer(text):
+        span = match.group()
+        if not span[0].isalpha():
+            # whitespace / punctuation: encode canonically, unchanged
+            ids.extend(tokenizer.encode(span, add_special_tokens=False))
+            continue
+
+        for syl in syllabify_filipino(span, syllable_dict):
+            # Try the syllable as a standalone single token first.
+            candidate_ids = tokenizer.encode(syl, add_special_tokens=False)
+            if len(candidate_ids) == 1:
+                ids.extend(candidate_ids)
+            else:
+                # Not in the model's lookup table as a single token -> fall
+                # back to character-level encoding for this syllable only.
+                ids.extend(encode_char_level(syl, tokenizer, vocab_to_id))
+    return ids
+
+
+SCHEMES = {
+    "canonical": encode_canonical,
+    "random": encode_random,
+    "char": encode_char_level,
+    "syllable": encode_syllable_level,
+}
+
+
+# ---------------------------------------------------------------------------
+# Data loading (matches the ACTUAL pacute-bench schemas -- see docstring)
+# ---------------------------------------------------------------------------
+
+def load_jsonl(path, max_samples=None):
+    samples = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            samples.append(json.loads(line))
+            if max_samples and len(samples) >= max_samples:
+                break
+    return samples
+
+
+def extract_fields(sample, lang="en"):
+    """Returns (instruction_text, gold_answer) for any of the three GEN
+    schemas found in pacute-bench/data/benchmarks/*.jsonl."""
+    if "prompts" in sample:
+        # Schema A: composition, manipulation, morphological_*, syllabification
+        p = sample["prompts"][0]
+        instruction = p.get(f"text_{lang}") or p.get("text_en")
+        gold = sample.get("label")
+    elif "prompt_en" in sample or "prompt_tl" in sample:
+        # Schema C: hierarchical
+        instruction = sample.get(f"prompt_{lang}") or sample.get("prompt_en")
+        gold = sample.get("answer")
+    elif "question" in sample:
+        # Schema B: langgame, cute, multi_digit_addition (no lang variants)
+        instruction = sample["question"]
+        gold = sample.get("answer")
+    else:
+        instruction, gold = None, None
+    return instruction, gold
+
+
+# ---------------------------------------------------------------------------
+# Generation + scoring
+# ---------------------------------------------------------------------------
+
+def generate_from_ids(model, tokenizer, input_ids, max_new_tokens, device):
+    input_tensor = torch.tensor([input_ids], device=device)
+    attn = torch.ones_like(input_tensor)
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id
+    with torch.no_grad():
+        out = model.generate(
+            input_ids=input_tensor,
+            attention_mask=attn,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=pad_id,
+        )
+    gen_ids = out[0][input_tensor.shape[1]:]
+    return tokenizer.decode(gen_ids, skip_special_tokens=True)
+
+
+def exact_match(pred, gold):
+    return pred.strip().lower() == str(gold).strip().lower()
+
+
+def contains_match(pred, gold):
+    return str(gold).strip().lower() in pred.strip().lower()
+
+
+def prefix_match(pred, gold):
+    return pred.strip().lower().startswith(str(gold).strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def build_prompt_text(tokenizer, instruction):
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a helpful assistant. Answer directly and concisely.",
+        },
+        {"role": "user", "content": instruction},
+    ]
+    return tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument(
+        "--repo-dir", default="./pacute-bench",
+        help="Path to a cloned raileymontalan/pacute-bench checkout",
+    )
+    parser.add_argument(
+        "--benchmark", default="morphological_extraction_gen", choices=GEN_BENCHMARKS,
+        help="Which *_gen benchmark file to load from <repo-dir>/data/benchmarks/",
+    )
+    parser.add_argument(
+        "--data", default=None,
+        help="Explicit path to a jsonl file, overrides --repo-dir/--benchmark",
+    )
+    parser.add_argument("--lang", default="en", choices=["en", "tl"])
+    parser.add_argument("--max-samples", type=int, default=50)
+    parser.add_argument("--max-new-tokens", type=int, default=24)
+    parser.add_argument(
+        "--schemes", nargs="+", default=["canonical", "random", "char", "syllable"],
+        choices=list(SCHEMES.keys()),
+    )
+    parser.add_argument("--seed", type=int, default=1859)
+    parser.add_argument("--dtype", default="auto", choices=["auto", "float16", "bfloat16", "float32"])
+    args = parser.parse_args()
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    data_path = args.data or os.path.join(args.repo_dir, "data", "benchmarks", f"{args.benchmark}.jsonl")
+    if "_mcq" in os.path.basename(data_path):
+        print(
+            "This script only handles *_gen files (free-form generation, scored "
+            "via exact/contains/prefix match). *_mcq files use a letter-label + "
+            "options schema meant for log-prob scoring -- see pacute-bench's README.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    syllables_path = os.path.join(args.repo_dir, "data", "corpora", "pacute_data", "syllables.jsonl")
+    syllable_dict = load_syllable_dict(syllables_path)
+    if "syllable" in args.schemes and not syllable_dict:
+        print(
+            f"WARNING: real syllable dictionary not found at {syllables_path}. "
+            "Falling back to the heuristic syllabifier for every word."
+        )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Loading model {args.model} on {device} ...")
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    dtype = None if args.dtype == "auto" else getattr(torch, args.dtype)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, torch_dtype=dtype, device_map=device
+    )
+    model.eval()
+
+    vocab_set, vocab_to_id = build_vocab(tokenizer)
+
+    samples = load_jsonl(data_path, max_samples=args.max_samples)
+    if not samples:
+        print(f"No samples loaded from {data_path}", file=sys.stderr)
+        sys.exit(1)
+
+    first_inp, first_tgt = extract_fields(samples[0], lang=args.lang)
+    if first_inp is None or first_tgt is None:
+        print(f"Could not parse schema for {data_path}. First record's keys:")
+        print(f"  {list(samples[0].keys())}")
+        print("This shouldn't happen for the standard *_gen files -- please check the file.")
+        sys.exit(1)
+
+    print(f"Loaded {len(samples)} samples from {data_path}")
+    print(f"Example instruction ({args.lang}): {first_inp}")
+    print(f"Example gold answer: {first_tgt}\n")
+
+    results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0} for scheme in args.schemes}
+
+    for i, sample in enumerate(samples):
+        instruction, gold = extract_fields(sample, lang=args.lang)
+        if instruction is None or gold is None:
+            continue
+
+        prompt_text = build_prompt_text(tokenizer, instruction)
+
+        for scheme in args.schemes:
+            encode_fn = SCHEMES[scheme]
+            input_ids = encode_fn(
+                prompt_text, tokenizer,
+                vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
+            )
+            pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
+
+            r = results[scheme]
+            r["n"] += 1
+            r["exact"] += exact_match(pred, gold)
+            r["contains"] += contains_match(pred, gold)
+            r["prefix"] += prefix_match(pred, gold)
+
+        if (i + 1) % 10 == 0:
+            print(f"  ... {i + 1}/{len(samples)} samples done")
+
+    print("\n=== Results ===")
+    print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8}")
+    for scheme in args.schemes:
+        r = results[scheme]
+        n = max(r["n"], 1)
+        print(
+            f"{scheme:<12} {r['n']:>5} "
+            f"{r['exact'] / n:>8.1%} {r['contains'] / n:>10.1%} {r['prefix'] / n:>8.1%}"
+        )
+
+    if "syllable" in args.schemes:
+        hits = _SYLLABLE_FALLBACK_COUNT["dict_hits"]
+        misses = _SYLLABLE_FALLBACK_COUNT["heuristic_fallbacks"]
+        total = hits + misses
+        if total:
+            print(
+                f"\n[syllable scheme] real-dictionary hits: {hits}/{total} "
+                f"({hits / total:.1%}), heuristic fallbacks: {misses}/{total} "
+                f"({misses / total:.1%})"
+            )
+
+
+if __name__ == "__main__":
+    main()
