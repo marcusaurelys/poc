@@ -366,16 +366,23 @@ def generate_from_ids(model, tokenizer, input_ids, max_new_tokens, device):
     return tokenizer.decode(gen_ids, skip_special_tokens=True)
 
 
+def normalize_label(s):
+    """Matches pacute-bench's own normalization for label comparison:
+    leading/trailing dashes stripped (affix markers like 'mapang-', '-um-',
+    '-in' aren't expected verbatim), lowercased, whitespace-trimmed."""
+    return str(s).strip().strip("-").strip().lower()
+
+
 def exact_match(pred, gold):
-    return pred.strip().lower() == str(gold).strip().lower()
+    return normalize_label(pred) == normalize_label(gold)
 
 
 def contains_match(pred, gold):
-    return str(gold).strip().lower() in pred.strip().lower()
+    return normalize_label(gold) in normalize_label(pred)
 
 
 def prefix_match(pred, gold):
-    return pred.strip().lower().startswith(str(gold).strip().lower())
+    return normalize_label(pred).startswith(normalize_label(gold))
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +426,16 @@ def main():
     )
     parser.add_argument("--seed", type=int, default=1859)
     parser.add_argument("--dtype", default="auto", choices=["auto", "float16", "bfloat16", "float32"])
+    parser.add_argument(
+        "--save-predictions", default=None,
+        help="Path to write a jsonl with every (scheme, id, instruction, gold, "
+             "prediction, correct) record -- for error analysis.",
+    )
+    parser.add_argument(
+        "--print-examples", type=int, default=5,
+        help="Print the first N samples' raw generations to stdout for a quick look "
+             "(0 to disable). Uses repr() so truncation/whitespace issues are visible.",
+    )
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -471,6 +488,7 @@ def main():
     print(f"Example gold answer: {first_tgt}\n")
 
     results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0} for scheme in args.schemes}
+    prediction_records = []
 
     for i, sample in enumerate(samples):
         instruction, gold = extract_fields(sample, lang=args.lang)
@@ -486,15 +504,40 @@ def main():
                 vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
             )
             pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
+            is_correct = exact_match(pred, gold)
 
             r = results[scheme]
             r["n"] += 1
-            r["exact"] += exact_match(pred, gold)
+            r["exact"] += is_correct
             r["contains"] += contains_match(pred, gold)
             r["prefix"] += prefix_match(pred, gold)
 
+            prediction_records.append({
+                "id": sample.get("id"),
+                "scheme": scheme,
+                "instruction": instruction,
+                "gold": gold,
+                "prediction": pred,
+                "num_input_tokens": len(input_ids),
+                "exact_match": bool(is_correct),
+            })
+
+            if i < args.print_examples:
+                print(f"  [{scheme}] id={sample.get('id')} tokens={len(input_ids)}")
+                print(f"    gold: {gold!r}")
+                print(f"    pred: {pred!r}")
+
+        if i < args.print_examples:
+            print()
+
         if (i + 1) % 10 == 0:
             print(f"  ... {i + 1}/{len(samples)} samples done")
+
+    if args.save_predictions:
+        with open(args.save_predictions, "w", encoding="utf-8") as f:
+            for rec in prediction_records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"\nWrote {len(prediction_records)} prediction records to {args.save_predictions}")
 
     print("\n=== Results ===")
     print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8}")
