@@ -48,6 +48,24 @@ DATA SCHEMA (confirmed against the actual repo, not guessed):
   generation -- this script only handles the *_gen files. Passing an *_mcq
   file will raise a clear error rather than silently scoring nonsense.
 
+QWEN3 / THINKING MODELS:
+  Qwen3 and similar reasoning models can emit a <think>...</think> block
+  before the actual answer. This script handles that in two ways:
+    - `--enable-thinking off|on|auto` controls it via the chat template's
+      enable_thinking flag (off by default, for faster + more directly
+      scorable output). It's a no-op on tokenizers that don't support the
+      kwarg (Qwen2.5, Llama, etc.) -- no error, just ignored.
+    - Scoring always strips a completed <think>...</think> block before
+      comparing to gold, regardless of the flag above (in case the template
+      still emits an empty pair, or you turn thinking on). If generation
+      hits <think> but never reaches </think>, that's a sign --max-new-tokens
+      is too small for the reasoning trace to finish -- the record is
+      flagged `truncated_mid_think: true` in --save-predictions and counted
+      in the `trunc` column of the results table, so you can tell "the model
+      was wrong" apart from "the model never got the chance to answer."
+  If you turn thinking on, bump --max-new-tokens well above the default
+  (256+) -- the script will warn you if it looks too small.
+
 Usage:
     pip install torch transformers accelerate
     git clone https://github.com/raileymontalan/pacute-bench.git
@@ -209,6 +227,7 @@ def encode_char_level(text, tokenizer, vocab_to_id=None, **_):
 
 _VOWELS = set("aeiouAEIOU")
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+|[^A-Za-zÀ-ÿ]+")
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 # Populated by load_syllable_dict(); tracked so you can see fallback rate.
 _SYLLABLE_FALLBACK_COUNT = {"dict_hits": 0, "heuristic_fallbacks": 0}
@@ -372,6 +391,22 @@ def generate_from_ids(model, tokenizer, input_ids, max_new_tokens, device):
     return tokenizer.decode(gen_ids, skip_special_tokens=True)
 
 
+def strip_thinking(text):
+    """Strips a Qwen3-style <think>...</think> reasoning block from a
+    generation before scoring. Returns (scored_text, was_truncated_mid_think).
+
+    If <think> appears without a matching </think>, the generation was cut
+    off by max_new_tokens before the model ever reached its answer -- in that
+    case we return the raw text unchanged (there's nothing reliable to strip)
+    and flag it, so you can tell "wrong answer" apart from "ran out of
+    budget while still reasoning" when reading results.
+    """
+    if "<think>" in text and "</think>" not in text:
+        return text, True
+    cleaned = _THINK_RE.sub("", text).strip()
+    return cleaned, False
+
+
 def normalize_label(s):
     """Matches pacute-bench's own normalization for label comparison:
     leading/trailing dashes stripped (affix markers like 'mapang-', '-um-',
@@ -395,7 +430,7 @@ def prefix_match(pred, gold):
 # Main
 # ---------------------------------------------------------------------------
 
-def build_prompt_text(tokenizer, instruction):
+def build_prompt_text(tokenizer, instruction, enable_thinking=None):
     messages = [
         {
             "role": "system",
@@ -403,9 +438,15 @@ def build_prompt_text(tokenizer, instruction):
         },
         {"role": "user", "content": instruction},
     ]
-    return tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
-    )
+    kwargs = dict(tokenize=False, add_generation_prompt=True)
+    if enable_thinking is not None:
+        try:
+            # Qwen3's chat template accepts enable_thinking. Older templates
+            # (Qwen2.5, Llama, etc.) don't recognize the kwarg at all.
+            return tokenizer.apply_chat_template(messages, enable_thinking=enable_thinking, **kwargs)
+        except TypeError:
+            pass
+    return tokenizer.apply_chat_template(messages, **kwargs)
 
 
 def main():
@@ -444,7 +485,28 @@ def main():
         help="Print the first N samples' raw generations to stdout for a quick look "
              "(0 to disable). Uses repr() so truncation/whitespace issues are visible.",
     )
+    parser.add_argument(
+        "--enable-thinking", choices=["auto", "on", "off"], default="off",
+        help="Controls Qwen3-style <think>...</think> reasoning mode via the chat "
+             "template's enable_thinking flag. 'off' (default): disables it for "
+             "faster, directly-scorable output. 'on': forces it on -- make sure "
+             "--max-new-tokens is generous (256+), otherwise generations get cut "
+             "off mid-thought before reaching an answer. 'auto': doesn't pass the "
+             "flag at all, so the tokenizer's own default applies. Ignored (no "
+             "effect, no error) by tokenizers whose chat template doesn't support it.",
+    )
     args = parser.parse_args()
+
+    thinking_map = {"auto": None, "on": True, "off": False}
+    enable_thinking = thinking_map[args.enable_thinking]
+    if enable_thinking is True and args.max_new_tokens < 256:
+        print(
+            f"WARNING: --enable-thinking on with --max-new-tokens {args.max_new_tokens} "
+            "is likely too small -- reasoning traces alone often run into the hundreds "
+            "of tokens, and generations that never reach </think> will be scored as "
+            "wrong (flagged as truncated_mid_think in --save-predictions) rather than "
+            "reflecting the model's actual answer. Consider --max-new-tokens 256 or higher."
+        )
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -509,14 +571,14 @@ def main():
         print(f"Example instruction ({args.lang}): {first_inp}")
         print(f"Example gold answer: {first_tgt}\n")
 
-        results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0} for scheme in args.schemes}
+        results = {scheme: {"exact": 0, "contains": 0, "prefix": 0, "n": 0, "truncated_mid_think": 0} for scheme in args.schemes}
 
         for i, sample in enumerate(samples):
             instruction, gold = extract_fields(sample, lang=args.lang)
             if instruction is None or gold is None:
                 continue
 
-            prompt_text = build_prompt_text(tokenizer, instruction)
+            prompt_text = build_prompt_text(tokenizer, instruction, enable_thinking=enable_thinking)
 
             for scheme in args.schemes:
                 encode_fn = SCHEMES[scheme]
@@ -524,7 +586,8 @@ def main():
                     prompt_text, tokenizer,
                     vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
                 )
-                pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
+                raw_pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
+                pred, truncated_mid_think = strip_thinking(raw_pred)
                 is_correct = exact_match(pred, gold)
 
                 r = results[scheme]
@@ -532,6 +595,7 @@ def main():
                 r["exact"] += is_correct
                 r["contains"] += contains_match(pred, gold)
                 r["prefix"] += prefix_match(pred, gold)
+                r["truncated_mid_think"] += truncated_mid_think
 
                 all_prediction_records.append({
                     "benchmark": bench_name,
@@ -539,7 +603,9 @@ def main():
                     "scheme": scheme,
                     "instruction": instruction,
                     "gold": gold,
+                    "raw_prediction": raw_pred,
                     "prediction": pred,
+                    "truncated_mid_think": truncated_mid_think,
                     "num_input_tokens": len(input_ids),
                     "exact_match": bool(is_correct),
                 })
@@ -547,7 +613,10 @@ def main():
                 if i < args.print_examples:
                     print(f"  [{scheme}] id={sample.get('id')} tokens={len(input_ids)}")
                     print(f"    gold: {gold!r}")
-                    print(f"    pred: {pred!r}")
+                    if truncated_mid_think:
+                        print(f"    pred: (truncated mid-<think>, raw={raw_pred!r})")
+                    else:
+                        print(f"    pred: {pred!r}")
 
             if i < args.print_examples:
                 print()
@@ -558,13 +627,14 @@ def main():
         all_results[bench_name] = results
 
         print(f"\n--- Results: {bench_name} ---")
-        print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8}")
+        print(f"{'scheme':<12} {'n':>5} {'exact':>8} {'contains':>10} {'prefix':>8} {'trunc':>7}")
         for scheme in args.schemes:
             r = results[scheme]
             n = max(r["n"], 1)
             print(
                 f"{scheme:<12} {r['n']:>5} "
-                f"{r['exact'] / n:>8.1%} {r['contains'] / n:>10.1%} {r['prefix'] / n:>8.1%}"
+                f"{r['exact'] / n:>8.1%} {r['contains'] / n:>10.1%} {r['prefix'] / n:>8.1%} "
+                f"{r['truncated_mid_think']:>7}"
             )
 
     if args.save_predictions:
