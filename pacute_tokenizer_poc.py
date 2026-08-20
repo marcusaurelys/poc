@@ -122,6 +122,23 @@ def build_vocab(tokenizer):
     return vocab_set, vocab_to_id
 
 
+def detect_space_marker(tokenizer):
+    """Auto-detects this tokenizer's marker for "this token starts with a
+    space" -- 'Ġ' for GPT2/Qwen/Llama-style byte-level BPE, '▁' for
+    SentencePiece-style tokenizers. Works by diffing tokenize(" x") against
+    tokenize("x"). Returns None if no such marker is detected (some
+    tokenizers handle word boundaries differently) -- callers should fall
+    back to a marker-agnostic strategy in that case.
+    """
+    with_space = tokenizer.tokenize(" x")
+    without_space = tokenizer.tokenize("x")
+    if with_space and without_space:
+        w, wo = with_space[0], without_space[0]
+        if w != wo and w.endswith(wo):
+            return w[: len(w) - len(wo)]
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Scheme 1: canonical
 # ---------------------------------------------------------------------------
@@ -203,11 +220,15 @@ def encode_random(text, tokenizer, vocab_set, vocab_to_id, **_):
 # Scheme 3: character-level
 # ---------------------------------------------------------------------------
 
-def encode_char_level(text, tokenizer, vocab_to_id=None, **_):
+def encode_char_level(text, tokenizer, vocab_to_id=None, space_marker=None, **_):
     """Splits each canonical token's internal string into single characters,
     looking each up in vocab directly; falls back to the tokenizer's own
-    encode() for characters that aren't standalone vocab entries (e.g. some
-    byte-level BPE tokenizers don't have a bare 'Ġ' entry)."""
+    encode() for characters that aren't standalone vocab entries. If the
+    character in question IS the tokenizer's space marker (e.g. 'Ġ') and
+    that marker isn't itself a standalone vocab entry, we encode an actual
+    space character instead -- feeding the marker glyph itself to encode()
+    would be meaningless (it's an internal display convention, not real
+    text the tokenizer knows how to interpret as raw input)."""
     if vocab_to_id is None:
         vocab_to_id = tokenizer.get_vocab()
     canonical_tokens = tokenizer.tokenize(text)
@@ -216,6 +237,8 @@ def encode_char_level(text, tokenizer, vocab_to_id=None, **_):
         for ch in tok:
             if ch in vocab_to_id:
                 ids.append(vocab_to_id[ch])
+            elif space_marker and ch == space_marker:
+                ids.extend(tokenizer.encode(" ", add_special_tokens=False))
             else:
                 ids.extend(tokenizer.encode(ch, add_special_tokens=False))
     return ids
@@ -299,26 +322,98 @@ def syllabify_filipino(word, syllable_dict=None):
     return _heuristic_syllabify(word)
 
 
-def encode_syllable_level(text, tokenizer, vocab_to_id=None, syllable_dict=None, **_):
+def encode_syllable_level(text, tokenizer, vocab_to_id=None, syllable_dict=None,
+                           space_marker=None, **_):
+    """Syllable-level encoding, built on top of the tokenizer's own canonical
+    tokenization -- NOT raw-text regex splitting -- specifically so leading
+    spaces are handled the same correct way as the random/char schemes.
+
+    Algorithm:
+      1. Get canonical tokens via tokenizer.tokenize(text). Each one either
+         starts with the space marker (word-initial) or doesn't (continues
+         the previous word/token).
+      2. Walk the canonical tokens, gluing consecutive alphabetic
+         continuation tokens back into whole orthographic words (a word can
+         span >1 canonical token, e.g. "Ġinay" + "os").
+      3. Syllabify each reconstructed word (real dictionary, heuristic
+         fallback -- see syllabify_filipino).
+      4. Re-encode each syllable. ONLY the first syllable of a word that was
+         itself word-initial gets the leading space reattached; every other
+         syllable is encoded bare, matching how BPE naturally handles
+         mid-word continuations.
+      5. Non-alphabetic tokens (punctuation, pure whitespace, digits) pass
+         through completely unchanged -- we're only touching the tokenization
+         of actual Filipino word content.
+
+    If this tokenizer's space marker can't be auto-detected, falls back to
+    a simpler raw-text approach (see _encode_syllable_level_fallback) --
+    which does NOT correctly preserve word-initial vs mid-word token
+    distinctions. A warning is printed once from main() when this happens.
+    """
     if vocab_to_id is None:
         vocab_to_id = tokenizer.get_vocab()
+    if space_marker is None:
+        return _encode_syllable_level_fallback(text, tokenizer, vocab_to_id, syllable_dict)
 
+    canonical_tokens = tokenizer.tokenize(text)
+    ids = []
+    i, n = 0, len(canonical_tokens)
+
+    while i < n:
+        tok = canonical_tokens[i]
+        has_leading_space = tok.startswith(space_marker)
+        plain = tok[len(space_marker):] if has_leading_space else tok
+
+        if not plain or not plain.isalpha():
+            # punctuation / pure-space / digit token -> pass through as-is
+            ids.append(vocab_to_id[tok])
+            i += 1
+            continue
+
+        # Glue together consecutive continuation tokens (no leading space
+        # marker, purely alphabetic) to reconstruct the whole word.
+        word_chars = plain
+        j = i + 1
+        while j < n:
+            nxt = canonical_tokens[j]
+            if nxt.startswith(space_marker) or not nxt.isalpha():
+                break
+            word_chars += nxt
+            j += 1
+
+        for k, syl in enumerate(syllabify_filipino(word_chars, syllable_dict)):
+            piece_text = (" " + syl) if (k == 0 and has_leading_space) else syl
+            candidate_ids = tokenizer.encode(piece_text, add_special_tokens=False)
+            if len(candidate_ids) == 1:
+                ids.extend(candidate_ids)
+            else:
+                # Not a single token in the model's vocab -> fall back to
+                # character-level encoding for this syllable only.
+                ids.extend(encode_char_level(piece_text, tokenizer, vocab_to_id, space_marker))
+        i = j
+    return ids
+
+
+def _encode_syllable_level_fallback(text, tokenizer, vocab_to_id, syllable_dict):
+    """Used only when detect_space_marker() couldn't identify this
+    tokenizer's space convention. Regex-splits raw text into word/non-word
+    spans and encodes each independently. NOTE: this does NOT correctly
+    preserve word-initial vs mid-word leading-space distinctions -- every
+    word's first syllable gets encoded bare (no leading space), which may
+    not match how this tokenizer represents word-initial tokens. Treat
+    syllable-scheme results as less reliable when this path is in use."""
     ids = []
     for match in _WORD_RE.finditer(text):
         span = match.group()
         if not span[0].isalpha():
-            # whitespace / punctuation: encode canonically, unchanged
             ids.extend(tokenizer.encode(span, add_special_tokens=False))
             continue
 
         for syl in syllabify_filipino(span, syllable_dict):
-            # Try the syllable as a standalone single token first.
             candidate_ids = tokenizer.encode(syl, add_special_tokens=False)
             if len(candidate_ids) == 1:
                 ids.extend(candidate_ids)
             else:
-                # Not in the model's lookup table as a single token -> fall
-                # back to character-level encoding for this syllable only.
                 ids.extend(encode_char_level(syl, tokenizer, vocab_to_id))
     return ids
 
@@ -549,6 +644,19 @@ def main():
 
     vocab_set, vocab_to_id = build_vocab(tokenizer)
 
+    space_marker = detect_space_marker(tokenizer)
+    print(f"Detected space marker: {space_marker!r}")
+    print(f"  tokenize(' inayos') -> {tokenizer.tokenize(' inayos')}")
+    print(f"  tokenize('inayos')  -> {tokenizer.tokenize('inayos')}")
+    if space_marker is None and "syllable" in args.schemes:
+        print(
+            "WARNING: could not auto-detect this tokenizer's space marker. The "
+            "syllable scheme will fall back to a simpler raw-text approach that "
+            "does NOT correctly preserve word-initial vs mid-word token "
+            "distinctions -- treat syllable results with extra caution for this model."
+        )
+    print()
+
     all_results = {}          # {benchmark_name: {scheme: {"exact":..,"contains":..,"prefix":..,"n":..}}}
     all_prediction_records = []
 
@@ -585,6 +693,7 @@ def main():
                 input_ids = encode_fn(
                     prompt_text, tokenizer,
                     vocab_set=vocab_set, vocab_to_id=vocab_to_id, syllable_dict=syllable_dict,
+                    space_marker=space_marker,
                 )
                 raw_pred = generate_from_ids(model, tokenizer, input_ids, args.max_new_tokens, device)
                 pred, truncated_mid_think = strip_thinking(raw_pred)
